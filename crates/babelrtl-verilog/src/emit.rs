@@ -11,6 +11,72 @@ use indexmap::IndexMap;
 
 use super::{EmitError, EmitResult};
 
+/// Prefix for emitter-generated temporary wires. Deterministic and reserved.
+const TEMP_PREFIX: &str = "__babelrtl_t";
+
+/// A temporary continuous assignment introduced for legal Verilog-2001 casts.
+#[derive(Debug, Clone)]
+pub(crate) struct TempWire {
+    pub name: String,
+    pub ty: SignalType,
+    pub rhs: String,
+}
+
+/// Emission context: module + deterministic temporary allocator.
+pub(crate) struct EmitCtx<'a> {
+    pub module: &'a Module,
+    temps: Vec<TempWire>,
+    next_temp: usize,
+}
+
+impl<'a> EmitCtx<'a> {
+    pub fn new(module: &'a Module) -> Self {
+        Self {
+            module,
+            temps: Vec::new(),
+            next_temp: 0,
+        }
+    }
+
+    pub fn temps(&self) -> &[TempWire] {
+        &self.temps
+    }
+
+    /// Allocate a uniquely named temporary wire; name cannot collide with user idents
+    /// that pass Ident validation if they forbid leading double-underscore, and is
+    /// still unique via a monotonic counter within the module emission.
+    fn alloc_temp(&mut self, ty: SignalType, rhs: String) -> String {
+        let name = format!("{}{}", TEMP_PREFIX, self.next_temp);
+        self.next_temp += 1;
+        self.temps.push(TempWire {
+            name: name.clone(),
+            ty,
+            rhs,
+        });
+        name
+    }
+
+    /// True when `text` is a bare identifier (safe for part-/bit-select).
+    fn is_primary_ident(text: &str) -> bool {
+        let mut chars = text.chars();
+        match chars.next() {
+            Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    }
+
+    /// Ensure `expr_text` of type `ty` can legally take a bit/part-select.
+    /// If not a primary identifier, materialize a temporary wire.
+    fn ensure_selectable(&mut self, ty: SignalType, expr_text: String) -> String {
+        if Self::is_primary_ident(&expr_text) {
+            expr_text
+        } else {
+            self.alloc_temp(ty, expr_text)
+        }
+    }
+}
+
 pub(crate) fn emit_port_decl(out: &mut String, port: &Port) -> EmitResult<()> {
     let dir = match port.dir {
         PortDir::Input => "input",
@@ -55,17 +121,35 @@ pub(crate) fn emit_signal_decl(out: &mut String, signal: &Signal, is_port: bool)
     Ok(())
 }
 
+pub(crate) fn emit_temp_decl(out: &mut String, temp: &TempWire) -> EmitResult<()> {
+    let signed = match temp.ty.signedness {
+        Signedness::Signed => " signed",
+        Signedness::Unsigned => "",
+    };
+    let range = if temp.ty.width.is_bit() {
+        String::new()
+    } else {
+        format!(" [{}:0]", temp.ty.width.bits() - 1)
+    };
+    writeln!(out, "    wire{}{} {};", signed, range, temp.name).map_err(fmt_err)?;
+    Ok(())
+}
+
+pub(crate) fn emit_temp_assign(out: &mut String, temp: &TempWire) -> EmitResult<()> {
+    writeln!(out, "    assign {} = {};", temp.name, temp.rhs).map_err(fmt_err)?;
+    Ok(())
+}
+
 pub(crate) fn emit_assign(
     out: &mut String,
-    module: &Module,
+    ctx: &mut EmitCtx<'_>,
     assign: &Assignment,
 ) -> EmitResult<()> {
-    let rhs = emit_expr(module, &assign.rhs)?;
+    let rhs = emit_expr(ctx, &assign.rhs)?;
     writeln!(out, "    assign {} = {};", assign.lhs, rhs).map_err(fmt_err)?;
     Ok(())
 }
 
-/// Canonical reset-domain key for grouping sequential assignments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ResetKey {
     signal: Ident,
@@ -91,11 +175,11 @@ struct SeqItem<'a> {
 
 type DomainKey = (Ident, Option<ResetKey>);
 
-pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitResult<()> {
+pub(crate) fn emit_sequential_blocks(out: &mut String, ctx: &mut EmitCtx<'_>) -> EmitResult<()> {
     let mut domains: IndexMap<DomainKey, Vec<SeqItem<'_>>> = IndexMap::new();
 
-    for seq in &module.seq_assigns {
-        let sig = module.find_signal(&seq.lhs).ok_or_else(|| {
+    for seq in &ctx.module.seq_assigns {
+        let sig = ctx.module.find_signal(&seq.lhs).ok_or_else(|| {
             EmitError::Unsupported(format!(
                 "sequential assignment to `{}` has no register declaration",
                 seq.lhs
@@ -130,11 +214,13 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
         });
     }
 
-    for ((clock, reset_key), items) in &domains {
+    let domain_list: Vec<_> = domains.into_iter().collect();
+
+    for ((clock, reset_key), items) in &domain_list {
         match reset_key {
-            Some(rk) if rk.async_reset => emit_async_reset_block(out, module, clock, rk, items)?,
-            Some(rk) => emit_sync_reset_block(out, module, clock, rk, items)?,
-            None => emit_no_reset_block(out, module, clock, items)?,
+            Some(rk) if rk.async_reset => emit_async_reset_block(out, ctx, clock, rk, items)?,
+            Some(rk) => emit_sync_reset_block(out, ctx, clock, rk, items)?,
+            None => emit_no_reset_block(out, ctx, clock, items)?,
         }
         writeln!(out).map_err(fmt_err)?;
     }
@@ -144,13 +230,13 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
 
 fn emit_no_reset_block(
     out: &mut String,
-    module: &Module,
+    ctx: &mut EmitCtx<'_>,
     clock: &Ident,
     items: &[SeqItem<'_>],
 ) -> EmitResult<()> {
     writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(module, item.rhs)?;
+        let e = emit_expr(ctx, item.rhs)?;
         writeln!(out, "        {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "    end").map_err(fmt_err)?;
@@ -159,7 +245,7 @@ fn emit_no_reset_block(
 
 fn emit_sync_reset_block(
     out: &mut String,
-    module: &Module,
+    ctx: &mut EmitCtx<'_>,
     clock: &Ident,
     rk: &ResetKey,
     items: &[SeqItem<'_>],
@@ -183,7 +269,7 @@ fn emit_sync_reset_block(
     }
     writeln!(out, "        end else begin").map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(module, item.rhs)?;
+        let e = emit_expr(ctx, item.rhs)?;
         writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "        end").map_err(fmt_err)?;
@@ -193,7 +279,7 @@ fn emit_sync_reset_block(
 
 fn emit_async_reset_block(
     out: &mut String,
-    module: &Module,
+    ctx: &mut EmitCtx<'_>,
     clock: &Ident,
     rk: &ResetKey,
     items: &[SeqItem<'_>],
@@ -223,7 +309,7 @@ fn emit_async_reset_block(
     }
     writeln!(out, "        end else begin").map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(module, item.rhs)?;
+        let e = emit_expr(ctx, item.rhs)?;
         writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "        end").map_err(fmt_err)?;
@@ -231,7 +317,6 @@ fn emit_async_reset_block(
     Ok(())
 }
 
-/// Infer expression type for emission (mirrors validator rules).
 fn infer_type(module: &Module, expr: &Expr) -> EmitResult<SignalType> {
     match expr {
         Expr::Ref(name) => module.type_of(name).ok_or_else(|| {
@@ -277,17 +362,17 @@ fn infer_type(module: &Module, expr: &Expr) -> EmitResult<SignalType> {
     }
 }
 
-pub(crate) fn emit_expr(module: &Module, expr: &Expr) -> EmitResult<String> {
+pub(crate) fn emit_expr(ctx: &mut EmitCtx<'_>, expr: &Expr) -> EmitResult<String> {
     match expr {
         Expr::Ref(name) => Ok(name.to_string()),
         Expr::Const(c) => emit_const(c),
         Expr::BinOp { op, lhs, rhs } => {
-            let mut l = emit_expr(module, lhs)?;
-            let r = emit_expr(module, rhs)?;
-            // Preserve signedness for arithmetic right shift (Verilog-2001 `>>>`).
+            let mut l = emit_expr(ctx, lhs)?;
+            let r = emit_expr(ctx, rhs)?;
             if *op == BinOp::Ashr {
-                if let Ok(lt) = infer_type(module, lhs) {
+                if let Ok(lt) = infer_type(ctx.module, lhs) {
                     if lt.signedness == Signedness::Signed {
+                        // $signed() accepts a general expression; no temp required.
                         l = format!("$signed({})", l);
                     }
                 }
@@ -296,7 +381,7 @@ pub(crate) fn emit_expr(module: &Module, expr: &Expr) -> EmitResult<String> {
             Ok(format!("({} {} {})", l, sym, r))
         }
         Expr::UnOp { op, expr } => {
-            let e = emit_expr(module, expr)?;
+            let e = emit_expr(ctx, expr)?;
             match op {
                 UnOp::Not => Ok(format!("(~{})", e)),
                 UnOp::Neg => Ok(format!("(-{})", e)),
@@ -306,17 +391,20 @@ pub(crate) fn emit_expr(module: &Module, expr: &Expr) -> EmitResult<String> {
             }
         }
         Expr::Select { expr, msb, lsb } => {
-            let e = emit_expr(module, expr)?;
+            // Part-select only legal on a primary. Materialize if needed.
+            let base_ty = infer_type(ctx.module, expr)?;
+            let e = emit_expr(ctx, expr)?;
+            let primary = ctx.ensure_selectable(base_ty, e);
             if msb == lsb {
-                Ok(format!("{}[{}]", e, msb))
+                Ok(format!("{}[{}]", primary, msb))
             } else {
-                Ok(format!("{}[{}:{}]", e, msb, lsb))
+                Ok(format!("{}[{}:{}]", primary, msb, lsb))
             }
         }
         Expr::Concat(parts) => {
             let mut pieces = Vec::with_capacity(parts.len());
             for p in parts {
-                pieces.push(emit_expr(module, p)?);
+                pieces.push(emit_expr(ctx, p)?);
             }
             Ok(format!("{{{}}}", pieces.join(", ")))
         }
@@ -325,51 +413,51 @@ pub(crate) fn emit_expr(module: &Module, expr: &Expr) -> EmitResult<String> {
             then_e,
             else_e,
         } => {
-            let c = emit_expr(module, cond)?;
-            let t = emit_expr(module, then_e)?;
-            let e = emit_expr(module, else_e)?;
+            let c = emit_expr(ctx, cond)?;
+            let t = emit_expr(ctx, then_e)?;
+            let e = emit_expr(ctx, else_e)?;
             Ok(format!("({} ? {} : {})", c, t, e))
         }
-        Expr::Cast { ty, expr } => emit_cast(module, ty, expr),
+        Expr::Cast { ty, expr } => emit_cast(ctx, ty, expr),
     }
 }
 
-/// Emit a Verilog-2001 cast that preserves both width and signedness.
+/// Emit a Verilog-2001 cast preserving width and signedness.
 ///
-/// - Same width, signedness only: `$signed(e)` / `$unsigned(e)`
-/// - Narrowing: `e[W-1:0]` then optional signedness system function
-/// - Unsigned widening: `{{pad{1'b0}}, e}`
-/// - Signed widening: `{{pad{e[MSB]}}, e}` (sign extension)
-fn emit_cast(module: &Module, ty: &SignalType, expr: &Expr) -> EmitResult<String> {
-    let src = infer_type(module, expr)?;
-    let e = emit_expr(module, expr)?;
+/// Part-/bit-selects are never applied to arbitrary parenthesized expressions.
+/// When a select is required on a compound value, a temporary wire is allocated.
+fn emit_cast(ctx: &mut EmitCtx<'_>, ty: &SignalType, expr: &Expr) -> EmitResult<String> {
+    let src = infer_type(ctx.module, expr)?;
+    let e = emit_expr(ctx, expr)?;
     let src_w = src.width.bits();
     let dst_w = ty.width.bits();
 
     let width_adjusted = if dst_w == src_w {
         e
     } else if dst_w < src_w {
-        // Narrow: take low bits (Verilog-2001 part-select).
+        // Narrow via part-select → requires a primary identifier.
+        let primary = ctx.ensure_selectable(src, e);
         if dst_w == 1 {
-            format!("{}[0]", e)
+            format!("{}[0]", primary)
         } else {
-            format!("{}[{}:0]", e, dst_w - 1)
+            format!("{}[{}:0]", primary, dst_w - 1)
         }
     } else {
         // Widen.
         let pad = dst_w - src_w;
         match src.signedness {
             Signedness::Signed => {
-                // Sign-extend: replicate the source MSB.
+                // Sign-extend needs bit-select of MSB → primary required.
+                let primary = ctx.ensure_selectable(src, e);
                 let msb = src_w - 1;
                 if pad == 1 {
-                    format!("{{{}[{}], {}}}", e, msb, e)
+                    format!("{{{}[{}], {}}}", primary, msb, primary)
                 } else {
-                    format!("{{{{{pad}{{{}[{}]}}}}, {}}}", e, msb, e)
+                    format!("{{{{{pad}{{{}[{}]}}}}, {}}}", primary, msb, primary)
                 }
             }
             Signedness::Unsigned => {
-                // Zero-extend.
+                // Zero-extend via concatenation accepts general expressions.
                 if pad == 1 {
                     format!("{{1'b0, {}}}", e)
                 } else {
@@ -379,8 +467,6 @@ fn emit_cast(module: &Module, ty: &SignalType, expr: &Expr) -> EmitResult<String
         }
     };
 
-    // Apply target signedness interpretation when it differs from source, or
-    // after width changes that produce an unsigned concat/select by default.
     let needs_signedness =
         ty.signedness != src.signedness || (dst_w != src_w && ty.signedness == Signedness::Signed);
 
