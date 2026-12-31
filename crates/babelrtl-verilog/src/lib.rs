@@ -45,7 +45,7 @@ pub fn emit_design(design: &Design) -> EmitResult<String> {
 pub fn emit_module(module: &Module) -> EmitResult<String> {
     let mut out = String::new();
 
-    write!(out, "module {} (\n", module.name).map_err(fmt_err)?;
+    writeln!(out, "module {} (", module.name).map_err(fmt_err)?;
     for (i, port) in module.ports.iter().enumerate() {
         let comma = if i + 1 < module.ports.len() { "," } else { "" };
         writeln!(out, "    {}{}", port.name, comma).map_err(fmt_err)?;
