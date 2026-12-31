@@ -1,5 +1,6 @@
 //! Emission helpers.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use babelrtl_core::Ident;
@@ -11,7 +12,11 @@ use indexmap::IndexMap;
 
 use super::{EmitError, EmitResult};
 
-/// Prefix for emitter-generated temporary wires. Deterministic and reserved.
+/// Preferred prefix for emitter-generated temporary wires.
+///
+/// The prefix alone is **not** a uniqueness guarantee: user designs may already
+/// declare identifiers with this prefix. The allocator skips any name that is
+/// already occupied in the module and among previously allocated temps.
 const TEMP_PREFIX: &str = "__babelrtl_t";
 
 /// A temporary continuous assignment introduced for legal Verilog-2001 casts.
@@ -26,14 +31,35 @@ pub(crate) struct TempWire {
 pub(crate) struct EmitCtx<'a> {
     pub module: &'a Module,
     temps: Vec<TempWire>,
+    /// All identifiers already used in the module or by prior temps.
+    occupied: HashSet<String>,
+    /// Monotonic counter for candidate names (`__babelrtl_t{N}`); may skip values.
     next_temp: usize,
 }
 
 impl<'a> EmitCtx<'a> {
     pub fn new(module: &'a Module) -> Self {
+        let mut occupied = HashSet::new();
+        occupied.insert(module.name.to_string());
+        for port in &module.ports {
+            occupied.insert(port.name.to_string());
+        }
+        for name in module.signals.keys() {
+            occupied.insert(name.to_string());
+        }
+        for mem in &module.memories {
+            occupied.insert(mem.name.to_string());
+        }
+        for clk in &module.clocks {
+            occupied.insert(clk.to_string());
+        }
+        for rst in &module.resets {
+            occupied.insert(rst.to_string());
+        }
         Self {
             module,
             temps: Vec::new(),
+            occupied,
             next_temp: 0,
         }
     }
@@ -42,12 +68,21 @@ impl<'a> EmitCtx<'a> {
         &self.temps
     }
 
-    /// Allocate a uniquely named temporary wire; name cannot collide with user idents
-    /// that pass Ident validation if they forbid leading double-underscore, and is
-    /// still unique via a monotonic counter within the module emission.
+    /// Allocate a uniquely named temporary wire.
+    ///
+    /// Candidate names are `__babelrtl_t0`, `__babelrtl_t1`, … in order. Any
+    /// candidate that collides with a module identifier (module name, ports,
+    /// signals, memories, clocks, resets) or a previously allocated temporary
+    /// is skipped. Allocation order is deterministic.
     fn alloc_temp(&mut self, ty: SignalType, rhs: String) -> String {
-        let name = format!("{}{}", TEMP_PREFIX, self.next_temp);
-        self.next_temp += 1;
+        let name = loop {
+            let candidate = format!("{}{}", TEMP_PREFIX, self.next_temp);
+            self.next_temp += 1;
+            if !self.occupied.contains(&candidate) {
+                break candidate;
+            }
+        };
+        self.occupied.insert(name.clone());
         self.temps.push(TempWire {
             name: name.clone(),
             ty,
