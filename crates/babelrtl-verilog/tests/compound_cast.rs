@@ -46,10 +46,7 @@ fn narrow_arithmetic_expression_uses_temp() {
 
     let v = emit_module(&module).unwrap();
     assert!(!has_illegal_select_on_paren(&v), "illegal select:\n{v}");
-    assert!(
-        v.contains("__babelrtl_t0"),
-        "expected temporary wire:\n{v}"
-    );
+    assert!(v.contains("__babelrtl_t0"), "expected temporary wire:\n{v}");
     assert!(
         v.contains("wire [7:0] __babelrtl_t0"),
         "temp width must be source width:\n{v}"
@@ -251,11 +248,7 @@ fn ashr_compound_signed_operand() {
         .unwrap()
         .assign(
             y,
-            Expr::binop(
-                BinOp::Ashr,
-                sum,
-                Expr::Const(ConstValue::new(1, u(8))),
-            ),
+            Expr::binop(BinOp::Ashr, sum, Expr::Const(ConstValue::new(1, u(8)))),
         )
         .build();
 
