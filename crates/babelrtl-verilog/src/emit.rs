@@ -235,9 +235,7 @@ fn emit_async_reset_block(
 fn infer_type(module: &Module, expr: &Expr) -> EmitResult<SignalType> {
     match expr {
         Expr::Ref(name) => module.type_of(name).ok_or_else(|| {
-            EmitError::Unsupported(format!(
-                "cannot infer type of unknown reference `{name}`"
-            ))
+            EmitError::Unsupported(format!("cannot infer type of unknown reference `{name}`"))
         }),
         Expr::Const(c) => Ok(c.ty),
         Expr::BinOp { op, lhs, rhs } => {
@@ -272,9 +270,9 @@ fn infer_type(module: &Module, expr: &Expr) -> EmitResult<SignalType> {
             }
             SignalType::unsigned(total).map_err(|e| EmitError::Unsupported(e.to_string()))
         }
-        Expr::Mux {
-            then_e, else_e, ..
-        } => infer_type(module, then_e).or_else(|_| infer_type(module, else_e)),
+        Expr::Mux { then_e, else_e, .. } => {
+            infer_type(module, then_e).or_else(|_| infer_type(module, else_e))
+        }
         Expr::Cast { ty, .. } => Ok(*ty),
     }
 }
@@ -383,8 +381,8 @@ fn emit_cast(module: &Module, ty: &SignalType, expr: &Expr) -> EmitResult<String
 
     // Apply target signedness interpretation when it differs from source, or
     // after width changes that produce an unsigned concat/select by default.
-    let needs_signedness = ty.signedness != src.signedness
-        || (dst_w != src_w && ty.signedness == Signedness::Signed);
+    let needs_signedness =
+        ty.signedness != src.signedness || (dst_w != src_w && ty.signedness == Signedness::Signed);
 
     if !needs_signedness {
         return Ok(width_adjusted);
