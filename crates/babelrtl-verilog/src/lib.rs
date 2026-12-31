@@ -74,7 +74,7 @@ pub fn emit_module(module: &Module) -> EmitResult<String> {
     }
 
     for assign in &module.assigns {
-        emit_assign(&mut out, assign)?;
+        emit_assign(&mut out, module, assign)?;
     }
     if !module.assigns.is_empty() {
         writeln!(out).map_err(fmt_err)?;
