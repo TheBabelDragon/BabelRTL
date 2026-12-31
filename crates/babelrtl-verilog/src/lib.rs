@@ -3,6 +3,10 @@
 //! The emitter produces synthesizable Verilog-2001 style modules.
 //! Output is deterministic: ports, signals, and statements are emitted
 //! in the order they appear in the IR (IndexMap / Vec order).
+//!
+//! Casts that require bit- or part-selects on compound expressions allocate
+//! deterministic temporary wires (`__babelrtl_tN`) so the result remains
+//! legal Verilog-2001.
 
 #![deny(missing_docs)]
 #![warn(clippy::all)]
@@ -43,6 +47,19 @@ pub fn emit_design(design: &Design) -> EmitResult<String> {
 
 /// Emit a single module as Verilog.
 pub fn emit_module(module: &Module) -> EmitResult<String> {
+    let mut ctx = EmitCtx::new(module);
+
+    // Emit body statements into a buffer while collecting temporaries.
+    let mut body = String::new();
+    for assign in &module.assigns {
+        emit_assign(&mut body, &mut ctx, assign)?;
+    }
+    if !module.assigns.is_empty() {
+        writeln!(body).map_err(fmt_err)?;
+    }
+    emit_sequential_blocks(&mut body, &mut ctx)?;
+
+    // Assemble module: header, ports, user signals, temps, temp assigns, body.
     let mut out = String::new();
 
     writeln!(out, "module {} (", module.name).map_err(fmt_err)?;
@@ -69,18 +86,25 @@ pub fn emit_module(module: &Module) -> EmitResult<String> {
         }
         emit_signal_decl(&mut out, signal, false)?;
     }
-    if !module.signals.is_empty() {
+
+    // Temporary wires from cast / select materialization (deterministic order).
+    if !ctx.temps().is_empty() {
+        if !module.signals.is_empty() || !module.ports.is_empty() {
+            writeln!(out).map_err(fmt_err)?;
+        }
+        for temp in ctx.temps() {
+            emit_temp_decl(&mut out, temp)?;
+        }
+        writeln!(out).map_err(fmt_err)?;
+        for temp in ctx.temps() {
+            emit_temp_assign(&mut out, temp)?;
+        }
+        writeln!(out).map_err(fmt_err)?;
+    } else if !module.signals.is_empty() {
         writeln!(out).map_err(fmt_err)?;
     }
 
-    for assign in &module.assigns {
-        emit_assign(&mut out, module, assign)?;
-    }
-    if !module.assigns.is_empty() {
-        writeln!(out).map_err(fmt_err)?;
-    }
-
-    emit_sequential_blocks(&mut out, module)?;
+    out.push_str(&body);
 
     writeln!(out, "endmodule").map_err(fmt_err)?;
     Ok(out)
