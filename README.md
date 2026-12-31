@@ -94,6 +94,9 @@ Source (future SV/VHDL) --> Frontend trait --> IR (babelrtl-ir)
 - No behavioral simulation engine; `babelrtl-sim` only defines a trait.
 - Memory read/write ports are not yet lowered to Verilog.
 - Latches are accepted in the IR but emission returns an explicit “unsupported” error.
+- Sequential emission requires an explicit `StorageKind::Register` with a clock; the emitter does not guess clocks.
+- Incompatible reset domains (async vs sync, different signals/polarities) are never merged into one `always` block.
+- Emitter targets Verilog-2001 (`$signed`/`$unsigned`, sized hex with optional `s` prefix); SystemVerilog-only cast syntax is not emitted.
 - No Yosys / Verilator / CIRCT integration in core tests.
 - FSM support is structural (register + logic), not a high-level FSM DSL.
 

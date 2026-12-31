@@ -15,3 +15,5 @@ See README.md for the full table. IR is HDL-independent; validation is mandatory
 ## Limitations
 
 No SV/VHDL parser, no sim engine, memory ports not lowered, latches unsupported in emitter, no external tool integration in core tests.
+
+Sequential blocks are grouped by `(clock, reset-domain)`. Reset domains differ by signal, polarity, and async/sync mode; incompatible domains produce separate `always` blocks. Missing register/clock configuration fails emission with an explicit error. Constants and casts use Verilog-2001 forms only.
