@@ -73,7 +73,10 @@ fn skips_user_occupied_temp_names() {
         v.contains("assign __babelrtl_t3 = (a + b)"),
         "temp assign on free name:\n{v}"
     );
-    assert!(v.contains("__babelrtl_t3[3:0]"), "select on free temp:\n{v}");
+    assert!(
+        v.contains("__babelrtl_t3[3:0]"),
+        "select on free temp:\n{v}"
+    );
 }
 
 #[test]
