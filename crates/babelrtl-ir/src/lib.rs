@@ -15,13 +15,13 @@
 #![deny(missing_docs)]
 #![warn(clippy::all)]
 
+mod design;
 mod expr;
 mod module;
-mod design;
 
+pub use design::*;
 pub use expr::*;
 pub use module::*;
-pub use design::*;
 
 use babelrtl_core::{CoreError, Ident};
 use babelrtl_types::{SignalType, TypeError};
