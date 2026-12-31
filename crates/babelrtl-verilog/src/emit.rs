@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 
 use babelrtl_core::Ident;
 use babelrtl_ir::{Assignment, Expr, Module, Port, PortDir, ResetSpec, Signal, StorageKind};
-use babelrtl_types::{BinOp, ConstValue, Signedness, UnOp};
+use babelrtl_types::{
+    infer_binop_type, infer_unop_type, BinOp, ConstValue, SignalType, Signedness, UnOp,
+};
 use indexmap::IndexMap;
 
 use super::{EmitError, EmitResult};
@@ -53,14 +55,17 @@ pub(crate) fn emit_signal_decl(out: &mut String, signal: &Signal, is_port: bool)
     Ok(())
 }
 
-pub(crate) fn emit_assign(out: &mut String, assign: &Assignment) -> EmitResult<()> {
-    let rhs = emit_expr(&assign.rhs)?;
+pub(crate) fn emit_assign(
+    out: &mut String,
+    module: &Module,
+    assign: &Assignment,
+) -> EmitResult<()> {
+    let rhs = emit_expr(module, &assign.rhs)?;
     writeln!(out, "    assign {} = {};", assign.lhs, rhs).map_err(fmt_err)?;
     Ok(())
 }
 
 /// Canonical reset-domain key for grouping sequential assignments.
-/// Registers with incompatible reset modes must not share an `always` block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ResetKey {
     signal: Ident,
@@ -78,19 +83,15 @@ impl ResetKey {
     }
 }
 
-/// One sequential assignment with its optional per-register reset value.
 struct SeqItem<'a> {
     lhs: &'a Ident,
     rhs: &'a Expr,
-    /// Reset value for this register; present only when the domain has a reset.
     reset_value: Option<&'a ConstValue>,
 }
 
 type DomainKey = (Ident, Option<ResetKey>);
 
 pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitResult<()> {
-    // Group by (clock, compatible reset configuration). Never merge async with
-    // sync, different reset signals, or different polarities into one block.
     let mut domains: IndexMap<DomainKey, Vec<SeqItem<'_>>> = IndexMap::new();
 
     for seq in &module.seq_assigns {
@@ -131,15 +132,9 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
 
     for ((clock, reset_key), items) in &domains {
         match reset_key {
-            Some(rk) if rk.async_reset => {
-                emit_async_reset_block(out, clock, rk, items)?;
-            }
-            Some(rk) => {
-                emit_sync_reset_block(out, clock, rk, items)?;
-            }
-            None => {
-                emit_no_reset_block(out, clock, items)?;
-            }
+            Some(rk) if rk.async_reset => emit_async_reset_block(out, module, clock, rk, items)?,
+            Some(rk) => emit_sync_reset_block(out, module, clock, rk, items)?,
+            None => emit_no_reset_block(out, module, clock, items)?,
         }
         writeln!(out).map_err(fmt_err)?;
     }
@@ -147,10 +142,15 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
     Ok(())
 }
 
-fn emit_no_reset_block(out: &mut String, clock: &Ident, items: &[SeqItem<'_>]) -> EmitResult<()> {
+fn emit_no_reset_block(
+    out: &mut String,
+    module: &Module,
+    clock: &Ident,
+    items: &[SeqItem<'_>],
+) -> EmitResult<()> {
     writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(item.rhs)?;
+        let e = emit_expr(module, item.rhs)?;
         writeln!(out, "        {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "    end").map_err(fmt_err)?;
@@ -159,11 +159,11 @@ fn emit_no_reset_block(out: &mut String, clock: &Ident, items: &[SeqItem<'_>]) -
 
 fn emit_sync_reset_block(
     out: &mut String,
+    module: &Module,
     clock: &Ident,
     rk: &ResetKey,
     items: &[SeqItem<'_>],
 ) -> EmitResult<()> {
-    // Synchronous reset: sensitivity list is clock-only (never promote to async).
     writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
     let rst_cond = if rk.active_high {
         format!("{}", rk.signal)
@@ -183,7 +183,7 @@ fn emit_sync_reset_block(
     }
     writeln!(out, "        end else begin").map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(item.rhs)?;
+        let e = emit_expr(module, item.rhs)?;
         writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "        end").map_err(fmt_err)?;
@@ -193,6 +193,7 @@ fn emit_sync_reset_block(
 
 fn emit_async_reset_block(
     out: &mut String,
+    module: &Module,
     clock: &Ident,
     rk: &ResetKey,
     items: &[SeqItem<'_>],
@@ -222,7 +223,7 @@ fn emit_async_reset_block(
     }
     writeln!(out, "        end else begin").map_err(fmt_err)?;
     for item in items {
-        let e = emit_expr(item.rhs)?;
+        let e = emit_expr(module, item.rhs)?;
         writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
     }
     writeln!(out, "        end").map_err(fmt_err)?;
@@ -230,18 +231,74 @@ fn emit_async_reset_block(
     Ok(())
 }
 
-pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
+/// Infer expression type for emission (mirrors validator rules).
+fn infer_type(module: &Module, expr: &Expr) -> EmitResult<SignalType> {
+    match expr {
+        Expr::Ref(name) => module.type_of(name).ok_or_else(|| {
+            EmitError::Unsupported(format!(
+                "cannot infer type of unknown reference `{name}`"
+            ))
+        }),
+        Expr::Const(c) => Ok(c.ty),
+        Expr::BinOp { op, lhs, rhs } => {
+            let lt = infer_type(module, lhs)?;
+            let rt = infer_type(module, rhs)?;
+            infer_binop_type(*op, lt, rt)
+                .map_err(|e| EmitError::Unsupported(format!("type error in binop: {e}")))
+        }
+        Expr::UnOp { op, expr } => {
+            let t = infer_type(module, expr)?;
+            infer_unop_type(*op, t)
+                .map_err(|e| EmitError::Unsupported(format!("type error in unop: {e}")))
+        }
+        Expr::Select { expr, msb, lsb } => {
+            let base = infer_type(module, expr)?;
+            if *msb < *lsb || *msb >= base.width.bits() {
+                return Err(EmitError::Unsupported(format!(
+                    "invalid select [{msb}:{lsb}] on width {}",
+                    base.width
+                )));
+            }
+            let width = msb - lsb + 1;
+            SignalType::unsigned(width).map_err(|e| EmitError::Unsupported(e.to_string()))
+        }
+        Expr::Concat(parts) => {
+            let mut total = 0u32;
+            for p in parts {
+                total = total.saturating_add(infer_type(module, p)?.width.bits());
+            }
+            if total == 0 {
+                return Err(EmitError::Unsupported("empty concatenation".into()));
+            }
+            SignalType::unsigned(total).map_err(|e| EmitError::Unsupported(e.to_string()))
+        }
+        Expr::Mux {
+            then_e, else_e, ..
+        } => infer_type(module, then_e).or_else(|_| infer_type(module, else_e)),
+        Expr::Cast { ty, .. } => Ok(*ty),
+    }
+}
+
+pub(crate) fn emit_expr(module: &Module, expr: &Expr) -> EmitResult<String> {
     match expr {
         Expr::Ref(name) => Ok(name.to_string()),
         Expr::Const(c) => emit_const(c),
         Expr::BinOp { op, lhs, rhs } => {
-            let l = emit_expr(lhs)?;
-            let r = emit_expr(rhs)?;
+            let mut l = emit_expr(module, lhs)?;
+            let r = emit_expr(module, rhs)?;
+            // Preserve signedness for arithmetic right shift (Verilog-2001 `>>>`).
+            if *op == BinOp::Ashr {
+                if let Ok(lt) = infer_type(module, lhs) {
+                    if lt.signedness == Signedness::Signed {
+                        l = format!("$signed({})", l);
+                    }
+                }
+            }
             let sym = binop_symbol(*op)?;
             Ok(format!("({} {} {})", l, sym, r))
         }
         Expr::UnOp { op, expr } => {
-            let e = emit_expr(expr)?;
+            let e = emit_expr(module, expr)?;
             match op {
                 UnOp::Not => Ok(format!("(~{})", e)),
                 UnOp::Neg => Ok(format!("(-{})", e)),
@@ -251,7 +308,7 @@ pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
             }
         }
         Expr::Select { expr, msb, lsb } => {
-            let e = emit_expr(expr)?;
+            let e = emit_expr(module, expr)?;
             if msb == lsb {
                 Ok(format!("{}[{}]", e, msb))
             } else {
@@ -261,7 +318,7 @@ pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
         Expr::Concat(parts) => {
             let mut pieces = Vec::with_capacity(parts.len());
             for p in parts {
-                pieces.push(emit_expr(p)?);
+                pieces.push(emit_expr(module, p)?);
             }
             Ok(format!("{{{}}}", pieces.join(", ")))
         }
@@ -270,25 +327,77 @@ pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
             then_e,
             else_e,
         } => {
-            let c = emit_expr(cond)?;
-            let t = emit_expr(then_e)?;
-            let e = emit_expr(else_e)?;
+            let c = emit_expr(module, cond)?;
+            let t = emit_expr(module, then_e)?;
+            let e = emit_expr(module, else_e)?;
             Ok(format!("({} ? {} : {})", c, t, e))
         }
-        Expr::Cast { ty, expr } => {
-            // Verilog-2001: use $signed/$unsigned (IEEE 1364-2001). Avoid SV `W'(expr)`.
-            let e = emit_expr(expr)?;
-            match ty.signedness {
-                Signedness::Signed => Ok(format!("$signed({})", e)),
-                Signedness::Unsigned => Ok(format!("$unsigned({})", e)),
+        Expr::Cast { ty, expr } => emit_cast(module, ty, expr),
+    }
+}
+
+/// Emit a Verilog-2001 cast that preserves both width and signedness.
+///
+/// - Same width, signedness only: `$signed(e)` / `$unsigned(e)`
+/// - Narrowing: `e[W-1:0]` then optional signedness system function
+/// - Unsigned widening: `{{pad{1'b0}}, e}`
+/// - Signed widening: `{{pad{e[MSB]}}, e}` (sign extension)
+fn emit_cast(module: &Module, ty: &SignalType, expr: &Expr) -> EmitResult<String> {
+    let src = infer_type(module, expr)?;
+    let e = emit_expr(module, expr)?;
+    let src_w = src.width.bits();
+    let dst_w = ty.width.bits();
+
+    let width_adjusted = if dst_w == src_w {
+        e
+    } else if dst_w < src_w {
+        // Narrow: take low bits (Verilog-2001 part-select).
+        if dst_w == 1 {
+            format!("{}[0]", e)
+        } else {
+            format!("{}[{}:0]", e, dst_w - 1)
+        }
+    } else {
+        // Widen.
+        let pad = dst_w - src_w;
+        match src.signedness {
+            Signedness::Signed => {
+                // Sign-extend: replicate the source MSB.
+                let msb = src_w - 1;
+                if pad == 1 {
+                    format!("{{{}[{}], {}}}", e, msb, e)
+                } else {
+                    format!("{{{{{pad}{{{}[{}]}}}}, {}}}", e, msb, e)
+                }
+            }
+            Signedness::Unsigned => {
+                // Zero-extend.
+                if pad == 1 {
+                    format!("{{1'b0, {}}}", e)
+                } else {
+                    format!("{{{{{pad}{{1'b0}}}}, {}}}", e)
+                }
             }
         }
+    };
+
+    // Apply target signedness interpretation when it differs from source, or
+    // after width changes that produce an unsigned concat/select by default.
+    let needs_signedness = ty.signedness != src.signedness
+        || (dst_w != src_w && ty.signedness == Signedness::Signed);
+
+    if !needs_signedness {
+        return Ok(width_adjusted);
+    }
+
+    match ty.signedness {
+        Signedness::Signed => Ok(format!("$signed({})", width_adjusted)),
+        Signedness::Unsigned => Ok(format!("$unsigned({})", width_adjusted)),
     }
 }
 
 pub(crate) fn emit_const(c: &ConstValue) -> EmitResult<String> {
     let w = c.ty.width.bits();
-    // Verilog-2001 sized hex; include signed marker when appropriate.
     match c.ty.signedness {
         Signedness::Signed => Ok(format!("{}'sh{:x}", w, c.bits)),
         Signedness::Unsigned => Ok(format!("{}'h{:x}", w, c.bits)),
@@ -296,7 +405,6 @@ pub(crate) fn emit_const(c: &ConstValue) -> EmitResult<String> {
 }
 
 pub(crate) fn binop_symbol(op: BinOp) -> EmitResult<&'static str> {
-    // `>>>` is Verilog-2001 arithmetic shift; valid for the foundation target.
     Ok(match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
