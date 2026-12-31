@@ -77,7 +77,10 @@ fn signed_widening_sign_extends() {
         v.contains("a[3]") && (v.contains("{{4{") || v.contains("{4{")),
         "expected sign-extend replica of MSB:\n{v}"
     );
-    assert!(v.contains("$signed"), "signed target should use $signed:\n{v}");
+    assert!(
+        v.contains("$signed"),
+        "signed target should use $signed:\n{v}"
+    );
 }
 
 #[test]
