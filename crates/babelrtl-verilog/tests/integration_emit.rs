@@ -21,10 +21,7 @@ fn adder_design() -> Design {
         .unwrap()
         .output(sum.clone(), SignalType::unsigned(8).unwrap())
         .unwrap()
-        .assign(
-            sum,
-            Expr::binop(BinOp::Add, Expr::Ref(a), Expr::Ref(b)),
-        )
+        .assign(sum, Expr::binop(BinOp::Add, Expr::Ref(a), Expr::Ref(b)))
         .build();
     let mut design = Design::new();
     design.add_module(module).unwrap();
@@ -114,7 +111,11 @@ fn fixture_adder_matches() {
             .trim()
             .to_string()
     };
-    assert_eq!(norm(&v), norm(fixture), "emitted Verilog diverged from fixture");
+    assert_eq!(
+        norm(&v),
+        norm(fixture),
+        "emitted Verilog diverged from fixture"
+    );
 }
 
 #[test]
