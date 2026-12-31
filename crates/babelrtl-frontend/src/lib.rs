@@ -78,6 +78,9 @@ mod tests {
             name: "systemverilog",
         };
         let err = fe.parse("module m; endmodule", None).unwrap_err();
-        assert!(matches!(err, FrontendError::NotImplemented("systemverilog")));
+        assert!(matches!(
+            err,
+            FrontendError::NotImplemented("systemverilog")
+        ));
     }
 }
