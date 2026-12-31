@@ -1,0 +1,13 @@
+[package]
+name = "babelrtl-types"
+description = "Signal types, widths, signedness, and arithmetic primitives for BabelRTL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+babelrtl-core = { workspace = true }
+thiserror = { workspace = true }
