@@ -83,15 +83,9 @@ fn cmd_validate(example: &str) -> Result<()> {
         }
     }
     if report.has_errors() {
-        bail!(
-            "validation failed with {} error(s)",
-            report.error_count()
-        );
+        bail!("validation failed with {} error(s)", report.error_count());
     }
-    println!(
-        "validation ok ({} diagnostic(s))",
-        report.diagnostics.len()
-    );
+    println!("validation ok ({} diagnostic(s))", report.diagnostics.len());
     Ok(())
 }
 
@@ -163,10 +157,7 @@ fn example_adder() -> Design {
         .unwrap()
         .output(sum.clone(), SignalType::unsigned(8).unwrap())
         .unwrap()
-        .assign(
-            sum,
-            Expr::binop(BinOp::Add, Expr::Ref(a), Expr::Ref(b)),
-        )
+        .assign(sum, Expr::binop(BinOp::Add, Expr::Ref(a), Expr::Ref(b)))
         .build();
 
     let mut design = Design::new();
