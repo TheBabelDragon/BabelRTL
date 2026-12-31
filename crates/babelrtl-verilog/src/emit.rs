@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use babelrtl_core::Ident;
-use babelrtl_ir::{Assignment, Expr, Module, Port, PortDir, Signal, StorageKind};
+use babelrtl_ir::{Assignment, Expr, Module, Port, PortDir, ResetSpec, Signal, StorageKind};
 use babelrtl_types::{BinOp, ConstValue, Signedness, UnOp};
 use indexmap::IndexMap;
 
@@ -59,109 +59,174 @@ pub(crate) fn emit_assign(out: &mut String, assign: &Assignment) -> EmitResult<(
     Ok(())
 }
 
-type SeqEntry<'a> = (&'a Ident, &'a Expr, Option<&'a babelrtl_ir::ResetSpec>);
+/// Canonical reset-domain key for grouping sequential assignments.
+/// Registers with incompatible reset modes must not share an `always` block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResetKey {
+    signal: Ident,
+    active_high: bool,
+    async_reset: bool,
+}
+
+impl ResetKey {
+    fn from_spec(r: &ResetSpec) -> Self {
+        Self {
+            signal: r.signal.clone(),
+            active_high: r.active_high,
+            async_reset: r.async_reset,
+        }
+    }
+}
+
+/// One sequential assignment with its optional per-register reset value.
+struct SeqItem<'a> {
+    lhs: &'a Ident,
+    rhs: &'a Expr,
+    /// Reset value for this register; present only when the domain has a reset.
+    reset_value: Option<&'a ConstValue>,
+}
+
+type DomainKey = (Ident, Option<ResetKey>);
 
 pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitResult<()> {
-    // Group sequential assignments by the clock of their target register.
-    let mut by_clock: IndexMap<Ident, Vec<SeqEntry<'_>>> = IndexMap::new();
+    // Group by (clock, compatible reset configuration). Never merge async with
+    // sync, different reset signals, or different polarities into one block.
+    let mut domains: IndexMap<DomainKey, Vec<SeqItem<'_>>> = IndexMap::new();
 
     for seq in &module.seq_assigns {
-        let sig = module.find_signal(&seq.lhs);
-        let (clock, reset) = match sig.and_then(|s| s.storage.as_ref()) {
+        let sig = module.find_signal(&seq.lhs).ok_or_else(|| {
+            EmitError::Unsupported(format!(
+                "sequential assignment to `{}` has no register declaration",
+                seq.lhs
+            ))
+        })?;
+
+        let (clock, reset_spec) = match sig.storage.as_ref() {
             Some(StorageKind::Register { clock, reset }) => (clock.clone(), reset.as_ref()),
             Some(StorageKind::Latch { .. }) => {
                 return Err(EmitError::Unsupported(
-                    "latch sequential emission not implemented in foundation".into(),
+                    "latch sequential emission is not supported; use edge-triggered registers"
+                        .into(),
                 ));
             }
             None => {
-                if let Some(clk) = module.clocks.first() {
-                    (clk.clone(), None)
-                } else {
-                    return Err(EmitError::Unsupported(format!(
-                        "sequential assignment to `{}` without known clock",
-                        seq.lhs
-                    )));
-                }
+                return Err(EmitError::Unsupported(format!(
+                    "sequential assignment to `{}` requires StorageKind::Register with an explicit clock",
+                    seq.lhs
+                )));
             }
         };
-        by_clock
-            .entry(clock)
-            .or_default()
-            .push((&seq.lhs, &seq.rhs, reset));
+
+        let (key, reset_value) = match reset_spec {
+            None => ((clock, None), None),
+            Some(r) => ((clock, Some(ResetKey::from_spec(r))), Some(&r.value)),
+        };
+
+        domains.entry(key).or_default().push(SeqItem {
+            lhs: &seq.lhs,
+            rhs: &seq.rhs,
+            reset_value,
+        });
     }
 
-    for (clock, assigns) in &by_clock {
-        let async_reset = assigns
-            .iter()
-            .find_map(|(_, _, r)| r.filter(|rs| rs.async_reset));
-
-        if let Some(rst) = async_reset {
-            let edge = if rst.active_high {
-                "posedge"
-            } else {
-                "negedge"
-            };
-            writeln!(
-                out,
-                "    always @(posedge {} or {} {}) begin",
-                clock, edge, rst.signal
-            )
-            .map_err(fmt_err)?;
-            let rst_cond = if rst.active_high {
-                format!("{}", rst.signal)
-            } else {
-                format!("!{}", rst.signal)
-            };
-            writeln!(out, "        if ({}) begin", rst_cond).map_err(fmt_err)?;
-            for (lhs, _, r) in assigns {
-                if let Some(rs) = r {
-                    let val = emit_const(&rs.value)?;
-                    writeln!(out, "            {} <= {};", lhs, val).map_err(fmt_err)?;
-                }
+    for ((clock, reset_key), items) in &domains {
+        match reset_key {
+            Some(rk) if rk.async_reset => {
+                emit_async_reset_block(out, clock, rk, items)?;
             }
-            writeln!(out, "        end else begin").map_err(fmt_err)?;
-            for (lhs, rhs, _) in assigns {
-                let e = emit_expr(rhs)?;
-                writeln!(out, "            {} <= {};", lhs, e).map_err(fmt_err)?;
+            Some(rk) => {
+                emit_sync_reset_block(out, clock, rk, items)?;
             }
-            writeln!(out, "        end").map_err(fmt_err)?;
-            writeln!(out, "    end").map_err(fmt_err)?;
-        } else {
-            writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
-            let sync_reset = assigns
-                .iter()
-                .find_map(|(_, _, r)| r.filter(|rs| !rs.async_reset));
-            if let Some(rst) = sync_reset {
-                let rst_cond = if rst.active_high {
-                    format!("{}", rst.signal)
-                } else {
-                    format!("!{}", rst.signal)
-                };
-                writeln!(out, "        if ({}) begin", rst_cond).map_err(fmt_err)?;
-                for (lhs, _, r) in assigns {
-                    if let Some(rs) = r {
-                        let val = emit_const(&rs.value)?;
-                        writeln!(out, "            {} <= {};", lhs, val).map_err(fmt_err)?;
-                    }
-                }
-                writeln!(out, "        end else begin").map_err(fmt_err)?;
-                for (lhs, rhs, _) in assigns {
-                    let e = emit_expr(rhs)?;
-                    writeln!(out, "            {} <= {};", lhs, e).map_err(fmt_err)?;
-                }
-                writeln!(out, "        end").map_err(fmt_err)?;
-            } else {
-                for (lhs, rhs, _) in assigns {
-                    let e = emit_expr(rhs)?;
-                    writeln!(out, "        {} <= {};", lhs, e).map_err(fmt_err)?;
-                }
+            None => {
+                emit_no_reset_block(out, clock, items)?;
             }
-            writeln!(out, "    end").map_err(fmt_err)?;
         }
         writeln!(out).map_err(fmt_err)?;
     }
 
+    Ok(())
+}
+
+fn emit_no_reset_block(out: &mut String, clock: &Ident, items: &[SeqItem<'_>]) -> EmitResult<()> {
+    writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
+    for item in items {
+        let e = emit_expr(item.rhs)?;
+        writeln!(out, "        {} <= {};", item.lhs, e).map_err(fmt_err)?;
+    }
+    writeln!(out, "    end").map_err(fmt_err)?;
+    Ok(())
+}
+
+fn emit_sync_reset_block(
+    out: &mut String,
+    clock: &Ident,
+    rk: &ResetKey,
+    items: &[SeqItem<'_>],
+) -> EmitResult<()> {
+    // Synchronous reset: sensitivity list is clock-only (never promote to async).
+    writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
+    let rst_cond = if rk.active_high {
+        format!("{}", rk.signal)
+    } else {
+        format!("!{}", rk.signal)
+    };
+    writeln!(out, "        if ({}) begin", rst_cond).map_err(fmt_err)?;
+    for item in items {
+        let val = item.reset_value.ok_or_else(|| {
+            EmitError::Unsupported(format!(
+                "register `{}` is in a reset domain but has no reset value",
+                item.lhs
+            ))
+        })?;
+        let v = emit_const(val)?;
+        writeln!(out, "            {} <= {};", item.lhs, v).map_err(fmt_err)?;
+    }
+    writeln!(out, "        end else begin").map_err(fmt_err)?;
+    for item in items {
+        let e = emit_expr(item.rhs)?;
+        writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
+    }
+    writeln!(out, "        end").map_err(fmt_err)?;
+    writeln!(out, "    end").map_err(fmt_err)?;
+    Ok(())
+}
+
+fn emit_async_reset_block(
+    out: &mut String,
+    clock: &Ident,
+    rk: &ResetKey,
+    items: &[SeqItem<'_>],
+) -> EmitResult<()> {
+    let edge = if rk.active_high { "posedge" } else { "negedge" };
+    writeln!(
+        out,
+        "    always @(posedge {} or {} {}) begin",
+        clock, edge, rk.signal
+    )
+    .map_err(fmt_err)?;
+    let rst_cond = if rk.active_high {
+        format!("{}", rk.signal)
+    } else {
+        format!("!{}", rk.signal)
+    };
+    writeln!(out, "        if ({}) begin", rst_cond).map_err(fmt_err)?;
+    for item in items {
+        let val = item.reset_value.ok_or_else(|| {
+            EmitError::Unsupported(format!(
+                "register `{}` is in a reset domain but has no reset value",
+                item.lhs
+            ))
+        })?;
+        let v = emit_const(val)?;
+        writeln!(out, "            {} <= {};", item.lhs, v).map_err(fmt_err)?;
+    }
+    writeln!(out, "        end else begin").map_err(fmt_err)?;
+    for item in items {
+        let e = emit_expr(item.rhs)?;
+        writeln!(out, "            {} <= {};", item.lhs, e).map_err(fmt_err)?;
+    }
+    writeln!(out, "        end").map_err(fmt_err)?;
+    writeln!(out, "    end").map_err(fmt_err)?;
     Ok(())
 }
 
@@ -172,7 +237,7 @@ pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
         Expr::BinOp { op, lhs, rhs } => {
             let l = emit_expr(lhs)?;
             let r = emit_expr(rhs)?;
-            let sym = binop_symbol(*op);
+            let sym = binop_symbol(*op)?;
             Ok(format!("({} {} {})", l, sym, r))
         }
         Expr::UnOp { op, expr } => {
@@ -211,20 +276,28 @@ pub(crate) fn emit_expr(expr: &Expr) -> EmitResult<String> {
             Ok(format!("({} ? {} : {})", c, t, e))
         }
         Expr::Cast { ty, expr } => {
+            // Verilog-2001: use $signed/$unsigned (IEEE 1364-2001). Avoid SV `W'(expr)`.
             let e = emit_expr(expr)?;
-            let w = ty.width.bits();
-            Ok(format!("{}'({})", w, e))
+            match ty.signedness {
+                Signedness::Signed => Ok(format!("$signed({})", e)),
+                Signedness::Unsigned => Ok(format!("$unsigned({})", e)),
+            }
         }
     }
 }
 
 pub(crate) fn emit_const(c: &ConstValue) -> EmitResult<String> {
     let w = c.ty.width.bits();
-    Ok(format!("{}'h{:x}", w, c.bits))
+    // Verilog-2001 sized hex; include signed marker when appropriate.
+    match c.ty.signedness {
+        Signedness::Signed => Ok(format!("{}'sh{:x}", w, c.bits)),
+        Signedness::Unsigned => Ok(format!("{}'h{:x}", w, c.bits)),
+    }
 }
 
-pub(crate) fn binop_symbol(op: BinOp) -> &'static str {
-    match op {
+pub(crate) fn binop_symbol(op: BinOp) -> EmitResult<&'static str> {
+    // `>>>` is Verilog-2001 arithmetic shift; valid for the foundation target.
+    Ok(match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
         BinOp::Mul => "*",
@@ -240,7 +313,7 @@ pub(crate) fn binop_symbol(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
-    }
+    })
 }
 
 pub(crate) fn fmt_err(e: std::fmt::Error) -> EmitError {
