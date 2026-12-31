@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/babelrtl-core",
+    "crates/babelrtl-types",
+    "crates/babelrtl-ir",
+    "crates/babelrtl-frontend",
+    "crates/babelrtl-opt",
+    "crates/babelrtl-verilog",
+    "crates/babelrtl-verify",
+    "crates/babelrtl-sim",
+    "crates/babelrtl-targets",
+    "crates/babelrtl-cli",
+]
+default-members = ["crates/babelrtl-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/TheBabelDragon/BabelRTL"
+homepage = "https://github.com/TheBabelDragon/BabelRTL"
+authors = ["TheBabelDragon"]
+keywords = ["rtl", "hardware", "verilog", "hdl", "fpga"]
+categories = ["compilers", "hardware-support"]
+
+[workspace.dependencies]
+babelrtl-core = { path = "crates/babelrtl-core", version = "0.1.0" }
+babelrtl-types = { path = "crates/babelrtl-types", version = "0.1.0" }
+babelrtl-ir = { path = "crates/babelrtl-ir", version = "0.1.0" }
+babelrtl-frontend = { path = "crates/babelrtl-frontend", version = "0.1.0" }
+babelrtl-opt = { path = "crates/babelrtl-opt", version = "0.1.0" }
+babelrtl-verilog = { path = "crates/babelrtl-verilog", version = "0.1.0" }
+babelrtl-verify = { path = "crates/babelrtl-verify", version = "0.1.0" }
+babelrtl-sim = { path = "crates/babelrtl-sim", version = "0.1.0" }
+babelrtl-targets = { path = "crates/babelrtl-targets", version = "0.1.0" }
+
+thiserror = "1.0"
+anyhow = "1.0"
+indexmap = "=2.2.6"
+hashbrown = "=0.14.5"
+clap = { version = "=4.4.18", features = ["derive"] }
+clap_derive = { version = "=4.4.7" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
