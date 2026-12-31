@@ -108,8 +108,7 @@ impl ModuleBuilder {
     /// Declare a combinational wire.
     pub fn wire(mut self, name: Ident, ty: SignalType) -> IrResult<Self> {
         self.register_name(&name)?;
-        self.signals
-            .insert(name.clone(), Signal::wire(name, ty));
+        self.signals.insert(name.clone(), Signal::wire(name, ty));
         Ok(self)
     }
 
