@@ -319,9 +319,7 @@ pub fn infer_binop_type(op: BinOp, lhs: SignalType, rhs: SignalType) -> TypeResu
             }
             Ok(SignalType::new(lhs.width, lhs.signedness))
         }
-        BinOp::Shl | BinOp::Shr | BinOp::Ashr => {
-            Ok(SignalType::new(lhs.width, lhs.signedness))
-        }
+        BinOp::Shl | BinOp::Shr | BinOp::Ashr => Ok(SignalType::new(lhs.width, lhs.signedness)),
         _ => unreachable!("comparison handled above"),
     }
 }
