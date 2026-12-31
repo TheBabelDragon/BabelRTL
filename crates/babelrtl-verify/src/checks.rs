@@ -26,14 +26,27 @@ pub(crate) fn validate_storage(
                 }
             }
             if let Some(r) = reset {
-                if module.type_of(&r.signal).is_none() {
-                    report.diagnostics.push(Diagnostic::error_on(
-                        r.signal.clone(),
-                        format!(
-                            "register `{reg_name}` references unknown reset `{}`",
-                            r.signal
-                        ),
-                    ));
+                match module.type_of(&r.signal) {
+                    None => {
+                        report.diagnostics.push(Diagnostic::error_on(
+                            r.signal.clone(),
+                            format!(
+                                "register `{reg_name}` references unknown reset `{}`",
+                                r.signal
+                            ),
+                        ));
+                    }
+                    Some(rst_ty) => {
+                        if !rst_ty.width.is_bit() {
+                            report.diagnostics.push(Diagnostic::error_on(
+                                r.signal.clone(),
+                                format!(
+                                    "reset signal `{}` must be exactly 1 bit wide, found width {}",
+                                    r.signal, rst_ty.width
+                                ),
+                            ));
+                        }
+                    }
                 }
                 if let Some(reg_ty) = module.type_of(reg_name) {
                     if r.value.ty.width != reg_ty.width {
@@ -42,6 +55,15 @@ pub(crate) fn validate_storage(
                             format!(
                                 "reset value width {} does not match register width {}",
                                 r.value.ty.width, reg_ty.width
+                            ),
+                        ));
+                    }
+                    if r.value.ty.signedness != reg_ty.signedness {
+                        report.diagnostics.push(Diagnostic::error_on(
+                            reg_name.clone(),
+                            format!(
+                                "reset value signedness ({}) does not match register signedness ({})",
+                                r.value.ty.signedness, reg_ty.signedness
                             ),
                         ));
                     }
@@ -311,5 +333,85 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.message.contains("unknown clock")));
+    }
+
+    #[test]
+    fn reset_signal_must_be_one_bit() {
+        let clk = id("clk");
+        let rst = id("rst");
+        let q = id("q");
+        let module = Module::builder(id("m"))
+            .input(clk.clone(), SignalType::bit())
+            .unwrap()
+            .input(rst.clone(), SignalType::unsigned(8).unwrap())
+            .unwrap()
+            .output(q.clone(), SignalType::unsigned(4).unwrap())
+            .unwrap()
+            .clock(clk.clone())
+            .reg(
+                q.clone(),
+                SignalType::unsigned(4).unwrap(),
+                StorageKind::Register {
+                    clock: clk,
+                    reset: Some(babelrtl_ir::ResetSpec {
+                        signal: rst,
+                        active_high: true,
+                        async_reset: false,
+                        value: ConstValue::zero(SignalType::unsigned(4).unwrap()),
+                    }),
+                },
+            )
+            .unwrap()
+            .build();
+        let report = validate_module(&module);
+        assert!(report.has_errors(), "wide reset must fail");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("exactly 1 bit")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn reset_value_signedness_must_match_register() {
+        let clk = id("clk");
+        let rst = id("rst");
+        let q = id("q");
+        let module = Module::builder(id("m"))
+            .input(clk.clone(), SignalType::bit())
+            .unwrap()
+            .input(rst.clone(), SignalType::bit())
+            .unwrap()
+            .output(q.clone(), SignalType::signed(8).unwrap())
+            .unwrap()
+            .clock(clk.clone())
+            .reg(
+                q.clone(),
+                SignalType::signed(8).unwrap(),
+                StorageKind::Register {
+                    clock: clk,
+                    reset: Some(babelrtl_ir::ResetSpec {
+                        signal: rst,
+                        active_high: true,
+                        async_reset: false,
+                        value: ConstValue::zero(SignalType::unsigned(8).unwrap()),
+                    }),
+                },
+            )
+            .unwrap()
+            .build();
+        let report = validate_module(&module);
+        assert!(report.has_errors(), "signedness mismatch must fail");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("signedness")),
+            "{:?}",
+            report.diagnostics
+        );
     }
 }
