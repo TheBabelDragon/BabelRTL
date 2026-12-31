@@ -28,7 +28,11 @@ pub(crate) fn emit_port_decl(out: &mut String, port: &Port) -> EmitResult<()> {
     Ok(())
 }
 
-pub(crate) fn emit_signal_decl(out: &mut String, signal: &Signal, is_port: bool) -> EmitResult<()> {
+pub(crate) fn emit_signal_decl(
+    out: &mut String,
+    signal: &Signal,
+    is_port: bool,
+) -> EmitResult<()> {
     let signed = match signal.ty.signedness {
         Signedness::Signed => " signed",
         Signedness::Unsigned => "",
@@ -55,9 +59,11 @@ pub(crate) fn emit_assign(out: &mut String, assign: &Assignment) -> EmitResult<(
     Ok(())
 }
 
+type SeqEntry<'a> = (&'a Ident, &'a Expr, Option<&'a babelrtl_ir::ResetSpec>);
+
 pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitResult<()> {
-    let mut by_clock: IndexMap<Ident, Vec<(&Ident, &Expr, Option<&babelrtl_ir::ResetSpec>)>> =
-        IndexMap::new();
+    // Group sequential assignments by the clock of their target register.
+    let mut by_clock: IndexMap<Ident, Vec<SeqEntry<'_>>> = IndexMap::new();
 
     for seq in &module.seq_assigns {
         let sig = module.find_signal(&seq.lhs);
@@ -86,12 +92,16 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
     }
 
     for (clock, assigns) in &by_clock {
-        let async_reset = assigns.iter().find_map(|(_, _, r)| {
-            r.filter(|rs| rs.async_reset).map(|rs| rs)
-        });
+        let async_reset = assigns
+            .iter()
+            .find_map(|(_, _, r)| r.filter(|rs| rs.async_reset));
 
         if let Some(rst) = async_reset {
-            let edge = if rst.active_high { "posedge" } else { "negedge" };
+            let edge = if rst.active_high {
+                "posedge"
+            } else {
+                "negedge"
+            };
             writeln!(
                 out,
                 "    always @(posedge {} or {} {}) begin",
@@ -119,9 +129,9 @@ pub(crate) fn emit_sequential_blocks(out: &mut String, module: &Module) -> EmitR
             writeln!(out, "    end").map_err(fmt_err)?;
         } else {
             writeln!(out, "    always @(posedge {}) begin", clock).map_err(fmt_err)?;
-            let sync_reset = assigns.iter().find_map(|(_, _, r)| {
-                r.filter(|rs| !rs.async_reset).map(|rs| rs)
-            });
+            let sync_reset = assigns
+                .iter()
+                .find_map(|(_, _, r)| r.filter(|rs| !rs.async_reset));
             if let Some(rst) = sync_reset {
                 let rst_cond = if rst.active_high {
                     format!("{}", rst.signal)
