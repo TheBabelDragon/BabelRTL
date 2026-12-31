@@ -1,0 +1,22 @@
+[package]
+name = "babelrtl-verilog"
+description = "Deterministic Verilog emitter for BabelRTL IR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+babelrtl-core = { workspace = true }
+babelrtl-ir = { workspace = true }
+babelrtl-types = { workspace = true }
+thiserror = { workspace = true }
+indexmap = { workspace = true }
+
+[dev-dependencies]
+babelrtl-verify = { workspace = true }
+babelrtl-core = { workspace = true }
+babelrtl-types = { workspace = true }
+babelrtl-ir = { workspace = true }

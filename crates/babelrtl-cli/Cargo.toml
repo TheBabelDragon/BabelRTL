@@ -1,0 +1,24 @@
+[package]
+name = "babelrtl-cli"
+description = "Command-line interface for BabelRTL validation, emission, and diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "babelrtl"
+path = "src/main.rs"
+
+[dependencies]
+babelrtl-core = { workspace = true }
+babelrtl-ir = { workspace = true }
+babelrtl-types = { workspace = true }
+babelrtl-verilog = { workspace = true }
+babelrtl-verify = { workspace = true }
+babelrtl-frontend = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }

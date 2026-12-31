@@ -1,0 +1,20 @@
+[package]
+name = "babelrtl-ir"
+description = "Strongly typed, Verilog-independent hardware intermediate representation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+babelrtl-core = { workspace = true }
+babelrtl-types = { workspace = true }
+thiserror = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+babelrtl-verify = { workspace = true }
+babelrtl-verilog = { workspace = true }
