@@ -28,11 +28,7 @@ pub(crate) fn emit_port_decl(out: &mut String, port: &Port) -> EmitResult<()> {
     Ok(())
 }
 
-pub(crate) fn emit_signal_decl(
-    out: &mut String,
-    signal: &Signal,
-    is_port: bool,
-) -> EmitResult<()> {
+pub(crate) fn emit_signal_decl(out: &mut String, signal: &Signal, is_port: bool) -> EmitResult<()> {
     let signed = match signal.ty.signedness {
         Signedness::Signed => " signed",
         Signedness::Unsigned => "",
@@ -42,7 +38,11 @@ pub(crate) fn emit_signal_decl(
     } else {
         format!(" [{}:0]", signal.ty.width.bits() - 1)
     };
-    let kw = if signal.is_sequential() { "reg" } else { "wire" };
+    let kw = if signal.is_sequential() {
+        "reg"
+    } else {
+        "wire"
+    };
     if is_port {
         if signal.is_sequential() {
             writeln!(out, "    reg{}{} {};", signed, range, signal.name).map_err(fmt_err)?;
